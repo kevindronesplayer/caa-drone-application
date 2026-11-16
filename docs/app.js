@@ -24,7 +24,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 function newState() {
   return {
     version: 5, step: 1, caseName: '', caseNameAuto: true, highAltitude: false, overview: DEFAULT_OVERVIEW,
-    coordFormat: 'decimal',
+    coordFormat: 'decimal', showCandidates: false,
     airspaces: [], launchPoints: [], seq: 1, asSeq: 1,
   };
 }
@@ -104,6 +104,8 @@ const ui = {
   airports: {},            // asId → 10 公里內的機場與最近跑道頭距離
   regions: {},             // asId → 涵蓋的縣市、是否跨海岸線、計為幾個空域
   aiBusy: false,
+  libraryOpen: true,       // 步驟 1 的空域庫區塊是否展開
+  libHover: null,
 };
 
 // 「空域N」的 N 就是排列順序：改名成空域1 會移到最前面，其他「空域N」依位置重新編號
@@ -537,6 +539,113 @@ function airspaceCountHtml() {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// 空域庫：存過的空域另外保存在這個瀏覽器（開新案件也不會清掉），可拖到地圖或按「加入」放進專案
+// ═══════════════════════════════════════════════════════════════
+const LIBRARY_KEY = 'caaDroneApp.library';
+const LIBRARY_DRAG_TYPE = 'text/x-caa-airspace';
+function loadLibrary() {
+  try { return JSON.parse(localStorage.getItem(LIBRARY_KEY)) || []; } catch { return []; }
+}
+let library = loadLibrary();
+function saveLibrary() {
+  try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(library)); } catch { toast('此瀏覽器無法儲存空域庫（可能是無痕模式）', 'error'); }
+}
+const geomOf = (a) => (a.type === 'circle'
+  ? { type: 'circle', center: a.center.slice(), radius: a.radius }
+  : { type: 'polygon', points: a.points.map((p) => p.slice()) });
+const sameGeom = (a, b) => JSON.stringify(geomOf(a)) === JSON.stringify(geomOf(b));
+const libShapeText = (it) => (it.type === 'circle' ? `圓形 半徑 ${Math.round(it.radius)} m` : `多邊形 ${it.points.length} 點`);
+
+function saveToLibrary(as) {
+  if (library.some((it) => sameGeom(it, as))) { toast('這個空域已經在空域庫裡了'); return; }
+  library.unshift({
+    id: `lib${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+    name: as.area || as.name, area: as.area || '', savedAt: Date.now(), ...geomOf(as),
+  });
+  saveLibrary();
+  ui.libraryOpen = true;
+  renderPanel();
+  toast(`已存到空域庫：${as.area || as.name}`, 'ok');
+}
+function addFromLibrary(id) {
+  const it = library.find((x) => x.id === id);
+  if (!it) return;
+  if (state.airspaces.some((a) => sameGeom(a, it))) { toast('目前專案已經有這個空域'); return; }
+  if (totalRegionCount() >= MAX_AIRSPACES) { toast(`每個專案最多 ${MAX_AIRSPACES} 個空域`, 'error'); return; }
+  if (ui.mode !== 'none') cancelMode();
+  if (state.step !== STEP.DRAW) goStep(STEP.DRAW);
+  const as = { id: uid('as'), name: `空域${state.airspaces.length + 1}`, area: it.area || '', areaAuto: true, ...geomOf(it) };
+  state.airspaces.push(as);
+  refreshDerived(as);
+  if (!as.area) fillAreaName(as);
+  save();
+  renderAirspaces();
+  renderLaunch();
+  selectAirspace(as.id, true);
+  toast(`已加入 ${as.name}（${it.name}）`, 'ok');
+}
+function libraryHtml() {
+  const items = library.map((it) => `
+    <div class="lib-item" draggable="true" data-lib-id="${it.id}" title="拖到地圖上即可加入目前專案">
+      <span class="drag-handle">⠿</span>
+      <div class="lib-main">
+        <input type="text" data-lib-name="${it.id}" value="${esc(it.name)}">
+        <div class="meta">${esc(it.area || '未填地點')}｜${libShapeText(it)}｜${new Date(it.savedAt).toLocaleDateString('zh-TW')}</div>
+      </div>
+      <div class="lp-actions">
+        <button class="btn ghost tiny" data-action="lib-view" data-id="${it.id}" title="在地圖上查看">📍</button>
+        <button class="btn tiny" data-action="lib-add" data-id="${it.id}">加入</button>
+        <button class="btn danger tiny" data-action="lib-delete" data-id="${it.id}" title="從空域庫刪除">✕</button>
+      </div>
+    </div>`).join('');
+  return `<details class="card library" data-library ${ui.libraryOpen ? 'open' : ''}>
+    <summary><b>📚 我的空域庫</b>（${library.length}）</summary>
+    <div class="meta">在空域卡片按「💾 存到空域庫」即可保存，之後申請同樣的空域，把它<b>拖到地圖上</b>或按「加入」就好。空域庫存在這個瀏覽器，開新案件也不會清掉；換電腦請用匯出／匯入。</div>
+    ${library.length > 4 ? '<input type="search" data-library-filter placeholder="搜尋名稱或地點">' : ''}
+    ${items || '<div class="empty">空域庫還是空的</div>'}
+    <div class="btn-row">
+      <button class="btn ghost tiny" data-action="lib-export" ${library.length ? '' : 'disabled'}>⬇ 匯出空域庫</button>
+      <button class="btn ghost tiny" data-action="lib-import">⬆ 匯入空域庫</button>
+    </div>
+  </details>`;
+}
+function exportLibrary() {
+  download(new Blob([JSON.stringify({ type: 'caa-airspace-library', version: 1, items: library }, null, 2)], { type: 'application/json' }), '空域庫.json');
+}
+function importLibrary(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const data = JSON.parse(reader.result);
+      const items = Array.isArray(data) ? data : data.items;
+      if (!Array.isArray(items)) throw new Error('格式不符');
+      let added = 0;
+      for (const it of items) {
+        const ok = (it.type === 'circle' && Array.isArray(it.center) && it.radius > 0) || (it.type === 'polygon' && Array.isArray(it.points) && it.points.length >= 3);
+        if (!ok || library.some((x) => sameGeom(x, it))) continue;
+        library.push({ ...it, id: it.id && !library.some((x) => x.id === it.id) ? it.id : `lib${Date.now().toString(36)}${added}`, savedAt: it.savedAt || Date.now() });
+        added += 1;
+      }
+      saveLibrary();
+      ui.libraryOpen = true;
+      renderPanel();
+      toast(`已匯入 ${added} 個空域${items.length - added ? `（${items.length - added} 個重複或格式不符已略過）` : ''}`, 'ok');
+    } catch (err) { toast(`無法匯入空域庫：${err.message}`, 'error'); }
+  };
+  reader.readAsText(file);
+}
+// 滑鼠移到空域庫項目上時，在地圖上以虛線預覽
+function previewLibraryItem(id, fit = false) {
+  libPreviewGroup.clearLayers();
+  const it = library.find((x) => x.id === id);
+  if (!it) return;
+  const style = { color: AS_COLOR, weight: 2, dashArray: '6,5', fillOpacity: 0.08, interactive: false };
+  const layer = it.type === 'circle' ? L.circle(it.center, { radius: it.radius, ...style }) : L.polygon(it.points, style);
+  layer.addTo(libPreviewGroup);
+  if (fit) map.fitBounds(layer.getBounds(), { padding: [60, 60], maxZoom: 16 });
+}
+
+// ═══════════════════════════════════════════════════════════════
 // 地圖
 // ═══════════════════════════════════════════════════════════════
 const map = L.map('map', { zoomControl: true }).setView([23.75, 120.95], 8);
@@ -565,8 +674,8 @@ const candGroup = L.layerGroup().addTo(map);
 const launchGroup = L.layerGroup().addTo(map);
 const elevGroup = L.layerGroup().addTo(map);
 const airportGroup = L.layerGroup().addTo(map);
+const libPreviewGroup = L.layerGroup().addTo(map);
 const layerControl = L.control.layers(baseLayers, {}, { collapsed: true }).addTo(map);
-layerControl.addOverlay(candGroup, '🌳 起飛點候選（公園／戶外停車場）');
 L.control.scale({ imperial: false }).addTo(map);
 
 const shapeById = {};
@@ -859,10 +968,10 @@ function updateHint() {
   } else if (ui.mode === 'drawCircle') {
     text = ui.draw.center ? '移動滑鼠調整半徑，再點一下完成（Esc 取消）' : '圓形：先點選圓心位置';
   } else if (ui.mode === 'addLaunch') {
-    text = `新增起飛點：點選「${getAs(ui.addFor)?.name}」範圍內的位置，或點候選點（Esc 取消）`;
+    text = `新增起飛點：點選「${getAs(ui.addFor)?.name}」範圍內的位置${state.showCandidates ? '，或點候選點' : ''}（Esc 取消）`;
   } else if (ui.mode === 'moveLaunch') {
     const lp = getLp(ui.selectedLaunchId);
-    text = `移動起飛點 ${lp ? launchLabel(lp) : ''}：點選空域內新位置或候選點，也可直接拖曳（Esc 取消）`;
+    text = `移動起飛點 ${lp ? launchLabel(lp) : ''}：點選空域內新位置${state.showCandidates ? '或候選點' : ''}，也可直接拖曳（Esc 取消）`;
   }
   hint.hidden = !text;
   hint.textContent = text;
@@ -1339,7 +1448,7 @@ function candIcon(kind) {
 }
 function renderCandidates() {
   candGroup.clearLayers();
-  if (state.step !== STEP.LAUNCH && state.step !== STEP.EXPORT) return;
+  if (!state.showCandidates || (state.step !== STEP.LAUNCH && state.step !== STEP.EXPORT)) return;
   state.airspaces.forEach((as) => {
     const c = ui.candidates[as.id];
     if (!c || c.key !== geomKey(as)) return;
@@ -1723,7 +1832,7 @@ function renderPanel() {
   }
 }
 function focusSignature(el) {
-  for (const attr of ['data-field', 'data-as-field', 'data-lp-field']) {
+  for (const attr of ['data-field', 'data-as-field', 'data-lp-field', 'data-lib-name']) {
     if (el.hasAttribute(attr)) {
       const id = el.dataset.id ? `[data-id="${el.dataset.id}"]` : '';
       return `[${attr}="${el.getAttribute(attr)}"]${id}`;
@@ -1766,6 +1875,7 @@ function renderDrawStep() {
       ${airspaceInfoHtml(as)}
       <div class="btn-row">
         <button class="btn ghost small" data-action="as-select" data-id="${as.id}">${as.id === ui.selectedAirspaceId ? '✏️ 編輯中' : '✏️ 選取編輯'}</button>
+        <button class="btn ghost small" data-action="lib-save" data-id="${as.id}">💾 存到空域庫</button>
         <button class="btn danger small" data-action="as-delete" data-id="${as.id}">🗑 刪除</button>
       </div>
     </div>`).join('');
@@ -1788,7 +1898,8 @@ function renderDrawStep() {
       </div></div>` : ''}
     ${ui.mode === 'drawCircle' ? '<div class="notice info">先點圓心，再點一下決定半徑；完成後可在下方輸入精確半徑或拖曳方形把手。</div>' : ''}
     ${state.airspaces.length ? airspaceCountHtml() : ''}
-    ${cards || '<div class="empty">尚未建立空域<br>點上方「畫多邊形」或「畫圓形」開始</div>'}
+    ${cards || '<div class="empty">尚未建立空域<br>點上方「畫多邊形」、「畫圓形」開始，或從下方空域庫拖到地圖上</div>'}
+    ${libraryHtml()}
   </div>
   ${footer(
     `<button class="btn ghost" data-action="export-kml" ${state.airspaces.length && !overLimit() ? '' : 'disabled'}>⬇ 輸出 KML</button>`,
@@ -1887,8 +1998,9 @@ function renderLaunchStep() {
     <div>
       <h2>步驟 2　預計起飛地點</h2>
       <p class="lead">每個空域自動產生 2 個起飛點：優先挑空域內<b>相距最遠</b>的公園或戶外停車場（離空域邊緣至少 20%），不足時用廟宇，再不足才用空域對角線上離邊緣約 25% 的位置。
-      點選地圖上的起飛點後，再點新位置或候選點（🌳公園／P停車場／廟）即可修改，也可直接拖曳（拖到候選點旁會自動吸附）。</p>
+      點選地圖上的起飛點後，再點新位置即可修改，也可直接拖曳（拖到公園／停車場／廟宇旁會自動吸附）。</p>
     </div>
+    <label class="inline toggle"><input type="checkbox" data-field="showCandidates" ${state.showCandidates ? 'checked' : ''}> 地圖上顯示所有找到的候選點（🌳公園／P停車場／廟），可直接點選替換</label>
     ${ui.mode === 'moveLaunch' ? `<div class="notice info">正在移動起飛點 <b>${launchLabel(getLp(ui.selectedLaunchId) || {})}</b>：點選空域內新位置或候選點。<button class="btn ghost tiny" data-action="mode-cancel">取消</button></div>` : ''}
     ${ui.mode === 'addLaunch' ? '<div class="notice info">點選空域內的位置或候選點以新增。<button class="btn ghost tiny" data-action="mode-cancel">取消</button></div>' : ''}
     ${groups}
@@ -1913,6 +2025,7 @@ function renderExportStep() {
         <span class="swatch" style="background:${AS_COLOR}"></span>
         <input type="text" data-as-field="name" data-id="${as.id}" value="${esc(as.name)}">
         <button class="btn ghost tiny" data-action="as-select" data-id="${as.id}" title="在地圖上編輯形狀">✏️</button>
+        <button class="btn ghost tiny" data-action="lib-save" data-id="${as.id}" title="存到空域庫">💾</button>
       </div>
       <label class="field">地點<input type="text" data-as-field="area" data-id="${as.id}" value="${esc(as.area)}"></label>
       ${airspaceInfoHtml(as)}
@@ -1964,6 +2077,7 @@ panelEl.addEventListener('input', (e) => {
     }
     save();
     if (key === 'coordFormat' || key === 'highAltitude') renderPanel();
+    if (key === 'showCandidates') { renderCandidates(); updateHint(); }
     return;
   }
   if (t.dataset.asField) {
@@ -1993,6 +2107,34 @@ panelEl.addEventListener('input', (e) => {
     const lp = getLp(t.dataset.id);
     if (lp) { lp[t.dataset.lpField] = t.value; save(); }
   }
+  if (t.dataset.libName) {
+    const it = library.find((x) => x.id === t.dataset.libName);
+    if (it) { it.name = t.value; saveLibrary(); }
+  }
+  if (t.hasAttribute('data-library-filter')) {
+    const q = t.value.trim();
+    panelEl.querySelectorAll('.lib-item').forEach((el) => {
+      const it = library.find((x) => x.id === el.dataset.libId);
+      el.hidden = Boolean(q) && !`${it?.name}${it?.area}`.includes(q);
+    });
+  }
+});
+panelEl.addEventListener('toggle', (e) => {
+  if (e.target.matches('[data-library]')) ui.libraryOpen = e.target.open;
+}, true);
+panelEl.addEventListener('mouseover', (e) => {
+  const item = e.target.closest('.lib-item');
+  if (item && item.dataset.libId !== ui.libHover) { ui.libHover = item.dataset.libId; previewLibraryItem(item.dataset.libId); }
+});
+panelEl.addEventListener('mouseout', (e) => {
+  const item = e.target.closest('.lib-item');
+  if (item && !item.contains(e.relatedTarget)) { ui.libHover = null; libPreviewGroup.clearLayers(); }
+});
+panelEl.addEventListener('dragstart', (e) => {
+  const item = e.target.closest?.('.lib-item');
+  if (!item) return;
+  e.dataTransfer.setData(LIBRARY_DRAG_TYPE, item.dataset.libId);
+  e.dataTransfer.effectAllowed = 'copy';
 });
 panelEl.addEventListener('change', (e) => {
   const t = e.target;
@@ -2038,15 +2180,29 @@ $('#kmlFile').addEventListener('change', async (e) => {
 });
 // 把 KML／KMZ 拖到地圖上即可匯入
 const mapWrap = $('.map-wrap');
-mapWrap.addEventListener('dragover', (e) => { e.preventDefault(); mapWrap.classList.add('drop-hover'); });
-mapWrap.addEventListener('dragleave', () => mapWrap.classList.remove('drop-hover'));
+mapWrap.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  const fromLibrary = e.dataTransfer.types.includes(LIBRARY_DRAG_TYPE);
+  e.dataTransfer.dropEffect = 'copy';
+  mapWrap.classList.toggle('drop-hover-lib', fromLibrary);
+  mapWrap.classList.toggle('drop-hover', !fromLibrary);
+});
+mapWrap.addEventListener('dragleave', (e) => {
+  if (!mapWrap.contains(e.relatedTarget)) mapWrap.classList.remove('drop-hover', 'drop-hover-lib');
+});
 mapWrap.addEventListener('drop', async (e) => {
   e.preventDefault();
-  mapWrap.classList.remove('drop-hover');
+  mapWrap.classList.remove('drop-hover', 'drop-hover-lib');
+  const libId = e.dataTransfer.getData(LIBRARY_DRAG_TYPE);
+  if (libId) { addFromLibrary(libId); return; }
   const files = [...e.dataTransfer.files].filter((f) => /\.km[lz]$/i.test(f.name));
   if (!files.length) { toast('請拖入 .kml 或 .kmz 檔', 'error'); return; }
   if (state.step !== 1) goStep(1);
   for (const f of files) await importKmlFile(f);
+});
+$('#libraryFile').addEventListener('change', (e) => {
+  if (e.target.files[0]) importLibrary(e.target.files[0]);
+  e.target.value = '';
 });
 $('#projectFile').addEventListener('change', (e) => {
   if (e.target.files[0]) openProject(e.target.files[0]);
@@ -2142,6 +2298,20 @@ function handleAction(action, data, btn) {
       break;
     case 'project-open': $('#projectFile').click(); break;
     case 'kml-import': $('#kmlFile').click(); break;
+    case 'lib-save': saveToLibrary(getAs(data.id)); break;
+    case 'lib-add': addFromLibrary(data.id); break;
+    case 'lib-view': previewLibraryItem(data.id, true); break;
+    case 'lib-delete': {
+      const it = library.find((x) => x.id === data.id);
+      if (!it || !confirm(`確定從空域庫刪除「${it.name}」？（不影響目前專案）`)) return;
+      library = library.filter((x) => x.id !== data.id);
+      saveLibrary();
+      libPreviewGroup.clearLayers();
+      renderPanel();
+      break;
+    }
+    case 'lib-export': exportLibrary(); break;
+    case 'lib-import': $('#libraryFile').click(); break;
     case 'project-save': saveProject(); break;
     default: break;
   }

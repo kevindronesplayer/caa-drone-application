@@ -248,3 +248,18 @@ details.notice[open] summary { margin-bottom: 4px; }
 .panel-footer .btn-row { flex-wrap: nowrap; }
 .leaflet-tooltip.lp-label { background: rgba(255,255,255,.92); border: 1px solid #b0bec5; box-shadow: none; padding: 1px 6px; font-size: 12px; font-weight: 600; color: #102a43; }
 .leaflet-tooltip.lp-label::before { display: none; }
+.toggle { font-size: 13px; gap: 8px; align-items: flex-start; line-height: 1.5; }
+.toggle input[type=checkbox] { width: auto; margin-top: 3px; }
+.library summary { cursor: pointer; }
+.library[open] summary { margin-bottom: 4px; }
+.lib-item { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center; padding: 6px; border: 1px solid var(--border); border-radius: 6px; background: #fff; cursor: grab; }
+.lib-item:hover { border-color: var(--primary); }
+.lib-item[hidden] { display: none; }
+.lib-main { min-width: 0; }
+.drag-handle { color: var(--muted); font-size: 16px; cursor: grab; }
+.map-wrap.drop-hover-lib::after {
+  content: '放開即可把空域加入目前專案'; position: absolute; inset: 0; z-index: 1500;
+  background: rgba(123, 31, 162, .18); border: 3px dashed #7b1fa2;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 20px; font-weight: 700; color: #4a148c; pointer-events: none;
+}
