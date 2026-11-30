@@ -21,10 +21,11 @@ const $ = (sel, el = document) => el.querySelector(sel);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // ── 狀態 ──────────────────────────────────────────────────────
+const DEFAULT_RANGE_KM = 10; // 無人機飛航範圍預設半徑
 function newState() {
   return {
-    version: 5, step: 1, caseName: '', caseNameAuto: true, highAltitude: false, overview: DEFAULT_OVERVIEW,
-    coordFormat: 'decimal', showCandidates: false, showLaunchRings: true,
+    version: 6, step: 1, caseName: '', caseNameAuto: true, highAltitude: false, overview: DEFAULT_OVERVIEW,
+    coordFormat: 'decimal', showCandidates: false, rangeKm: DEFAULT_RANGE_KM, rangeHidden: [],
     airspaces: [], launchPoints: [], seq: 1, asSeq: 1,
   };
 }
@@ -56,6 +57,14 @@ function migrate(s) {
     if (s.step === 2) s.step = 3; else if (s.step === 3) s.step = 2;
     s.version = 5;
   }
+  if (s.version < 6) { // v6：10 公里範圍圈改為「無人機飛航範圍」，半徑可調、可逐空域開關
+    s.rangeKm = DEFAULT_RANGE_KM;
+    s.rangeHidden = s.showLaunchRings === false ? s.airspaces.map((as) => as.id) : [];
+    delete s.showLaunchRings;
+    s.version = 6;
+  }
+  if (!(s.rangeKm > 0)) s.rangeKm = DEFAULT_RANGE_KM;
+  if (!Array.isArray(s.rangeHidden)) s.rangeHidden = [];
   s.overview = ensureClosing(s.overview || ''); // 結語一定在最後一行
   return s;
 }
@@ -663,7 +672,7 @@ const baseLayers = {
 baseLayers['OpenStreetMap'].addTo(map);
 
 map.createPane('caa').style.zIndex = 350;
-map.createPane('rings').style.zIndex = 380; // 起飛點 10 公里範圍圈：在限制區之上、空域之下，不擋點擊
+map.createPane('rings').style.zIndex = 380; // 無人機飛航範圍：在限制區之上、空域之下，不擋點擊
 map.createPane('airspace').style.zIndex = 420;
 map.createPane('cand').style.zIndex = 590;
 const caaRenderer = L.canvas({ pane: 'caa' });
@@ -674,9 +683,8 @@ const drawGroup = L.layerGroup().addTo(map);
 const candGroup = L.layerGroup().addTo(map);
 const launchGroup = L.layerGroup().addTo(map);
 const ringGroup = L.layerGroup().addTo(map);
-const LAUNCH_RING_M = 10000;
-// 舊存檔沒有這個欄位，視為開啟
-const showRings = () => state.step === STEP.LAUNCH && state.showLaunchRings !== false;
+// 無人機飛航範圍：以起飛點為圓心、半徑 state.rangeKm 公里，可逐空域開關（只在步驟 2 顯示）
+const showRange = (asId) => state.step === STEP.LAUNCH && !state.rangeHidden.includes(asId);
 const elevGroup = L.layerGroup().addTo(map);
 const airportGroup = L.layerGroup().addTo(map);
 const libPreviewGroup = L.layerGroup().addTo(map);
@@ -1435,9 +1443,9 @@ function renderLaunch() {
     });
     m.bindTooltip(`${esc(lp.name || '')}${outside ? '（在空域外！）' : ''}`, { permanent: true, direction: 'right', offset: [8, -18], className: 'lp-label' });
     m.on('click', (e) => { L.DomEvent.stopPropagation(e); if (editable) selectLaunch(lp.id); });
-    // 步驟 2：以起飛點為圓心畫 10 公里範圍圈，拖曳時跟著移動
-    const ring = showRings() && L.circle([lp.lat, lp.lng], {
-      radius: LAUNCH_RING_M, pane: 'rings', interactive: false,
+    // 步驟 2：以起飛點為圓心畫無人機飛航範圍，拖曳時跟著移動
+    const ring = showRange(as.id) && L.circle([lp.lat, lp.lng], {
+      radius: state.rangeKm * 1000, pane: 'rings', interactive: false,
       color: '#0277bd', weight: 1.5, dashArray: '8,6', fillColor: '#0277bd', fillOpacity: 0.04,
     }).addTo(ringGroup);
     if (ring) m.on('drag', (e) => ring.setLatLng(e.target.getLatLng()));
@@ -1988,6 +1996,20 @@ function launchRowsHtml(as, compact = false) {
   }).join('') || '<div class="meta">尚無起飛點</div>';
 }
 
+function rangeCardHtml() {
+  if (!state.airspaces.length) return '';
+  const shown = state.airspaces.filter((as) => !state.rangeHidden.includes(as.id)).length;
+  return `<div class="card range-card">
+    <div class="inline range-head"><b>無人機飛航範圍</b>
+      <span class="range-km">半徑 <input type="number" data-range-km min="0.1" max="200" step="0.5" value="${state.rangeKm}"> 公里</span></div>
+    <div class="meta">以每個起飛點為圓心畫圓，勾選要顯示的空域：</div>
+    <div class="range-list">${state.airspaces.map((as) => `<label class="inline toggle"><input type="checkbox" data-range-as="${as.id}" ${state.rangeHidden.includes(as.id) ? '' : 'checked'}> ${esc(as.name)}<span class="meta">${esc(as.area)}</span></label>`).join('')}</div>
+    ${state.airspaces.length > 1 ? `<div class="btn-row">
+      <button class="btn ghost tiny" data-action="range-all" ${shown === state.airspaces.length ? 'disabled' : ''}>全部顯示</button>
+      <button class="btn ghost tiny" data-action="range-none" ${shown === 0 ? 'disabled' : ''}>全部隱藏</button></div>` : ''}
+  </div>`;
+}
+
 function renderLaunchStep() {
   const groups = state.airspaces.map((as) => {
     const c = ui.candidates[as.id];
@@ -2013,7 +2035,7 @@ function renderLaunchStep() {
       <p class="lead">每個空域自動產生 2 個起飛點：優先挑空域內<b>相距最遠</b>的公園或戶外停車場（離空域邊緣至少 20%），不足時用廟宇，再不足才用空域對角線上離邊緣約 25% 的位置。
       點選地圖上的起飛點後，再點新位置即可修改，也可直接拖曳（拖到公園／停車場／廟宇旁會自動吸附）。</p>
     </div>
-    <label class="inline toggle"><input type="checkbox" data-field="showLaunchRings" ${state.showLaunchRings !== false ? 'checked' : ''}> 顯示起飛點 10 公里範圍圈（以每個起飛點為圓心）</label>
+    ${rangeCardHtml()}
     <label class="inline toggle"><input type="checkbox" data-field="showCandidates" ${state.showCandidates ? 'checked' : ''}> 地圖上顯示所有找到的候選點（🌳公園／P停車場／廟），可直接點選替換</label>
     ${ui.mode === 'moveLaunch' ? `<div class="notice info">正在移動起飛點 <b>${launchLabel(getLp(ui.selectedLaunchId) || {})}</b>：點選空域內新位置或候選點。<button class="btn ghost tiny" data-action="mode-cancel">取消</button></div>` : ''}
     ${ui.mode === 'addLaunch' ? '<div class="notice info">點選空域內的位置或候選點以新增。<button class="btn ghost tiny" data-action="mode-cancel">取消</button></div>' : ''}
@@ -2092,7 +2114,18 @@ panelEl.addEventListener('input', (e) => {
     save();
     if (key === 'coordFormat' || key === 'highAltitude') renderPanel();
     if (key === 'showCandidates') { renderCandidates(); updateHint(); }
-    if (key === 'showLaunchRings') renderLaunch();
+    return;
+  }
+  if (t.hasAttribute('data-range-km')) {
+    const km = Number(t.value);
+    if (km > 0 && km <= 200) { state.rangeKm = km; save(); renderLaunch(); }
+    return;
+  }
+  if (t.dataset.rangeAs) {
+    const id = t.dataset.rangeAs;
+    state.rangeHidden = state.rangeHidden.filter((x) => x !== id);
+    if (!t.checked) state.rangeHidden.push(id);
+    save(); renderLaunch(); renderPanel();
     return;
   }
   if (t.dataset.asField) {
@@ -2273,6 +2306,8 @@ function handleAction(action, data, btn) {
       if (lpsOf(data.id).length && !confirm(`重新產生會取代「${as.name}」目前的起飛點，確定？`)) return;
       autoGenerate(as);
       break;
+    case 'range-all': state.rangeHidden = []; save(); renderLaunch(); renderPanel(); break;
+    case 'range-none': state.rangeHidden = state.airspaces.map((x) => x.id); save(); renderLaunch(); renderPanel(); break;
     case 'lp-insert': insertLaunchIntoOverview(); break;
     case 'ai-expand': runAiExpand(); break;
     case 'api-key-save': {

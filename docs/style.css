@@ -250,6 +250,12 @@ details.notice[open] summary { margin-bottom: 4px; }
 .leaflet-tooltip.lp-label::before { display: none; }
 .toggle { font-size: 13px; gap: 8px; align-items: flex-start; line-height: 1.5; }
 .toggle input[type=checkbox] { width: auto; margin-top: 3px; }
+.range-card { gap: 6px; }
+.range-head { justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.range-km { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.range-km input { width: 72px; }
+.range-list { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.range-list .meta { margin-left: 4px; }
 .library summary { cursor: pointer; }
 .library[open] summary { margin-bottom: 4px; }
 .lib-item { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center; padding: 6px; border: 1px solid var(--border); border-radius: 6px; background: #fff; cursor: grab; }
