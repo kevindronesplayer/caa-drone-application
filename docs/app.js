@@ -24,7 +24,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 function newState() {
   return {
     version: 5, step: 1, caseName: '', caseNameAuto: true, highAltitude: false, overview: DEFAULT_OVERVIEW,
-    coordFormat: 'decimal', showCandidates: false,
+    coordFormat: 'decimal', showCandidates: false, showLaunchRings: true,
     airspaces: [], launchPoints: [], seq: 1, asSeq: 1,
   };
 }
@@ -663,6 +663,7 @@ const baseLayers = {
 baseLayers['OpenStreetMap'].addTo(map);
 
 map.createPane('caa').style.zIndex = 350;
+map.createPane('rings').style.zIndex = 380; // 起飛點 10 公里範圍圈：在限制區之上、空域之下，不擋點擊
 map.createPane('airspace').style.zIndex = 420;
 map.createPane('cand').style.zIndex = 590;
 const caaRenderer = L.canvas({ pane: 'caa' });
@@ -672,6 +673,10 @@ const editGroup = L.layerGroup().addTo(map);
 const drawGroup = L.layerGroup().addTo(map);
 const candGroup = L.layerGroup().addTo(map);
 const launchGroup = L.layerGroup().addTo(map);
+const ringGroup = L.layerGroup().addTo(map);
+const LAUNCH_RING_M = 10000;
+// 舊存檔沒有這個欄位，視為開啟
+const showRings = () => state.step === STEP.LAUNCH && state.showLaunchRings !== false;
 const elevGroup = L.layerGroup().addTo(map);
 const airportGroup = L.layerGroup().addTo(map);
 const libPreviewGroup = L.layerGroup().addTo(map);
@@ -1416,6 +1421,7 @@ function launchIcon(label, color, selected, outside) {
 }
 function renderLaunch() {
   launchGroup.clearLayers();
+  ringGroup.clearLayers();
   if (state.step < STEP.LAUNCH && !state.launchPoints.length) return;
   const editable = (state.step === STEP.LAUNCH || state.step === STEP.EXPORT) && !['drawPolygon', 'drawCircle'].includes(ui.mode);
   state.launchPoints.forEach((lp) => {
@@ -1429,11 +1435,18 @@ function renderLaunch() {
     });
     m.bindTooltip(`${esc(lp.name || '')}${outside ? '（在空域外！）' : ''}`, { permanent: true, direction: 'right', offset: [8, -18], className: 'lp-label' });
     m.on('click', (e) => { L.DomEvent.stopPropagation(e); if (editable) selectLaunch(lp.id); });
+    // 步驟 2：以起飛點為圓心畫 10 公里範圍圈，拖曳時跟著移動
+    const ring = showRings() && L.circle([lp.lat, lp.lng], {
+      radius: LAUNCH_RING_M, pane: 'rings', interactive: false,
+      color: '#0277bd', weight: 1.5, dashArray: '8,6', fillColor: '#0277bd', fillOpacity: 0.04,
+    }).addTo(ringGroup);
+    if (ring) m.on('drag', (e) => ring.setLatLng(e.target.getLatLng()));
     m.on('dragend', (e) => {
       const ll = e.target.getLatLng();
       if (!insideAirspace(as, ll.lat, ll.lng)) {
         toast(`起飛點必須在「${as.name}」範圍內`, 'error');
         m.setLatLng([lp.lat, lp.lng]);
+        if (ring) ring.setLatLng([lp.lat, lp.lng]);
         return;
       }
       ui.selectedLaunchId = lp.id;
@@ -2000,6 +2013,7 @@ function renderLaunchStep() {
       <p class="lead">每個空域自動產生 2 個起飛點：優先挑空域內<b>相距最遠</b>的公園或戶外停車場（離空域邊緣至少 20%），不足時用廟宇，再不足才用空域對角線上離邊緣約 25% 的位置。
       點選地圖上的起飛點後，再點新位置即可修改，也可直接拖曳（拖到公園／停車場／廟宇旁會自動吸附）。</p>
     </div>
+    <label class="inline toggle"><input type="checkbox" data-field="showLaunchRings" ${state.showLaunchRings !== false ? 'checked' : ''}> 顯示起飛點 10 公里範圍圈（以每個起飛點為圓心）</label>
     <label class="inline toggle"><input type="checkbox" data-field="showCandidates" ${state.showCandidates ? 'checked' : ''}> 地圖上顯示所有找到的候選點（🌳公園／P停車場／廟），可直接點選替換</label>
     ${ui.mode === 'moveLaunch' ? `<div class="notice info">正在移動起飛點 <b>${launchLabel(getLp(ui.selectedLaunchId) || {})}</b>：點選空域內新位置或候選點。<button class="btn ghost tiny" data-action="mode-cancel">取消</button></div>` : ''}
     ${ui.mode === 'addLaunch' ? '<div class="notice info">點選空域內的位置或候選點以新增。<button class="btn ghost tiny" data-action="mode-cancel">取消</button></div>' : ''}
@@ -2078,6 +2092,7 @@ panelEl.addEventListener('input', (e) => {
     save();
     if (key === 'coordFormat' || key === 'highAltitude') renderPanel();
     if (key === 'showCandidates') { renderCandidates(); updateHint(); }
+    if (key === 'showLaunchRings') renderLaunch();
     return;
   }
   if (t.dataset.asField) {
