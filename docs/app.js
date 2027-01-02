@@ -110,6 +110,7 @@ const ui = {
   candidates: {},          // asId → { key, list, loading, error }
   caa: { items: [], source: null },
   warnings: {},            // asId → { zones: [], kinks: bool }
+  airportAll: {},          // asId → 所有機場與最近跑道頭距離（由近到遠，供手動指定）
   airports: {},            // asId → 10 公里內的機場與最近跑道頭距離
   regions: {},             // asId → 涵蓋的縣市、是否跨海岸線、計為幾個空域
   aiBusy: false,
@@ -148,9 +149,23 @@ function asFeature(as) {
   ring.push(ring[0]);
   return turf.polygon([ring]);
 }
+// 民航局活動申請系統只收最多 6 點的多邊形，72 點的圓會被退回「檔案有問題」。
+// 圓形空域一律以正六邊形輸出：預設外切（涵蓋整個圓），可改為內接（不超出圓）
+const hexMode = (as) => (as.hex === 'inner' ? 'inner' : 'outer');
+function hexPoints(as) {
+  const r = hexMode(as) === 'inner' ? as.radius : as.radius / Math.cos(Math.PI / 6);
+  return [0, 1, 2, 3, 4, 5].map((i) => {
+    const c = turf.destination([as.center[1], as.center[0]], r / 1000, i * 60, { units: 'kilometers' }).geometry.coordinates;
+    return [c[1], c[0]];
+  });
+}
+// 實際送出申請的形狀：限制區、縣市、機場距離、地表高度都以此計算
+const applyShape = (as) => (as.type === 'circle' ? { type: 'polygon', points: hexPoints(as) } : as);
 const distM = (a, b) => turf.distance([a[1], a[0]], [b[1], b[0]], { units: 'meters' });
 function insideAirspace(as, lat, lng) {
-  if (as.type === 'circle') return distM(as.center, [lat, lng]) <= as.radius;
+  if (as.type === 'circle') {
+    return distM(as.center, [lat, lng]) <= as.radius && (hexMode(as) === 'outer' || insideAirspace(applyShape(as), lat, lng));
+  }
   if (as.points.length < 3) return false;
   return turf.booleanPointInPolygon([lng, lat], asFeature(as));
 }
@@ -160,7 +175,7 @@ function asCenter(as) {
   return [c[1], c[0]];
 }
 const asArea = (as) => turf.area(asFeature(as));
-const geomKey = (as) => JSON.stringify(as.type === 'circle' ? [as.center, Math.round(as.radius)] : as.points);
+const geomKey = (as) => JSON.stringify(as.type === 'circle' ? [as.center, Math.round(as.radius), hexMode(as)] : as.points);
 
 // ── 座標格式 ──────────────────────────────────────────────────
 function dmsParts(v) {
@@ -187,9 +202,7 @@ function fmtCoord(p) {
   if (state.coordFormat === 'ckwt') return `${ckwt(lat)},${ckwt(lng)}`;
   return `${dmsText(lat, 'N', 'S')} ${dmsText(lng, 'E', 'W')}`;
 }
-const ckwtList = (as) => as.type === 'circle'
-  ? `${ckwt(as.center[0])},${ckwt(as.center[1])}`
-  : as.points.map((p) => `${ckwt(p[0])},${ckwt(p[1])}`).join(' ');
+const ckwtList = (as) => applyShape(as).points.map((p) => `${ckwt(p[0])},${ckwt(p[1])}`).join(' ');
 const ft = (m) => Math.round(Number(m) * 3.28084);
 
 // ── 提示訊息 ──────────────────────────────────────────────────
@@ -317,14 +330,7 @@ function loadTerrainTile(z, x, y) {
   return terrainTiles.get(key);
 }
 // 快速點在空域內判斷（逐像素用，turf 太慢）
-function insideTester(as) {
-  if (as.type === 'circle') {
-    const [clat, clng] = as.center;
-    const kx = 111320 * Math.cos(clat * Math.PI / 180);
-    const r2 = as.radius ** 2;
-    return (lat, lng) => ((lng - clng) * kx) ** 2 + ((lat - clat) * 110540) ** 2 <= r2;
-  }
-  const pts = as.points;
+function insideTester({ points: pts }) {
   return (lat, lng) => {
     let inside = false;
     for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
@@ -335,7 +341,9 @@ function insideTester(as) {
   };
 }
 async function computeMaxElevation(as) {
-  const [w, s, e, n] = turf.bbox(asFeature(as));
+  const key = geomKey(as);
+  const shape = applyShape(as);
+  const [w, s, e, n] = turf.bbox(asFeature(shape));
   let z = TERRAIN_MAX_ZOOM;
   const range = (zz) => [Math.floor(lng2tx(w, zz)), Math.floor(lng2tx(e, zz)), Math.floor(lat2ty(n, zz)), Math.floor(lat2ty(s, zz))];
   while (z > 8) {
@@ -344,7 +352,7 @@ async function computeMaxElevation(as) {
     z -= 1;
   }
   const [x0, x1, y0, y1] = range(z);
-  const inside = insideTester(as);
+  const inside = insideTester(shape);
   let best = null;
   const jobs = [];
   for (let x = x0; x <= x1; x++) {
@@ -373,7 +381,7 @@ async function computeMaxElevation(as) {
     best = { m: data[i] * 256 + data[i + 1] + data[i + 2] / 256 - 32768, lat, lng };
   }
   const m = Math.max(0, best.m); // 海面為負值
-  return { v: ELEV_VERSION, key: geomKey(as), m: Math.round(m), ft: Math.ceil(m * 3.28084), lat: best.lat, lng: best.lng };
+  return { v: ELEV_VERSION, key, m: Math.round(m), ft: Math.ceil(m * 3.28084), lat: best.lat, lng: best.lng };
 }
 const ELEV_VERSION = 2; // v2：英尺改為無條件進位
 const MIN_HEIGHT_MARGIN_FT = 400;
@@ -432,32 +440,32 @@ async function loadRunways() {
   } catch (err) { console.warn('跑道資料載入失敗', err); /* 沒有跑道資料就不顯示機場距離 */ }
 }
 // 空域上離 pt 最近的點（pt 在空域內則為 pt 本身）
-function nearestPointInAirspace(as, lat, lng) {
-  if (insideAirspace(as, lat, lng)) return [lat, lng];
-  if (as.type === 'circle') {
-    const bearing = turf.bearing([as.center[1], as.center[0]], [lng, lat]);
-    const c = turf.destination([as.center[1], as.center[0]], as.radius / 1000, bearing, { units: 'kilometers' }).geometry.coordinates;
-    return [c[1], c[0]];
-  }
-  const p = turf.nearestPointOnLine(turf.polygonToLine(asFeature(as)), [lng, lat]).geometry.coordinates;
+function nearestPointInAirspace(shape, lat, lng) {
+  if (insideAirspace(shape, lat, lng)) return [lat, lng];
+  const p = turf.nearestPointOnLine(turf.polygonToLine(asFeature(shape)), [lng, lat]).geometry.coordinates;
   return [p[1], p[0]];
 }
+// 手動指定要測量的機場（as.measure）不受範圍限制
 // 在機場範圍內 = 碰到民航局公告的機場範圍，或距跑道頭 10 公里內；每座機場各算最近跑道頭距離
 function updateAirports(as) {
   const zoneIcaos = ui.warnings[as.id]?.airportIcaos || new Set();
-  const near = [];
+  const shape = applyShape(as);
+  const near = []; const all = [];
   for (const ap of runwayData) {
     let best = null;
     for (const th of ap.thresholds) {
-      const p = nearestPointInAirspace(as, th.lat, th.lng);
+      const p = nearestPointInAirspace(shape, th.lat, th.lng);
       const d = distM(p, [th.lat, th.lng]);
       if (!best || d < best.d) best = { d, th, p };
     }
     const inZone = zoneIcaos.has(ap.icao);
-    if (best && (inZone || best.d <= AIRPORT_RANGE_M)) {
-      near.push({ icao: ap.icao, name: ap.name, rwy: best.th.rwy, th: [best.th.lat, best.th.lng], p: best.p, nm: best.d / NM, inZone });
-    }
+    if (!best) continue;
+    const auto = inZone || best.d <= AIRPORT_RANGE_M;
+    const item = { icao: ap.icao, name: ap.name, rwy: best.th.rwy, th: [best.th.lat, best.th.lng], p: best.p, nm: best.d / NM, inZone, manual: !auto };
+    all.push(item);
+    if (auto || as.measure?.includes(ap.icao)) near.push(item);
   }
+  ui.airportAll[as.id] = all.sort((a, b) => a.nm - b.nm);
   near.sort((a, b) => a.nm - b.nm);
   // 範圍內但沒有跑道座標的機場（例：七美）
   zoneIcaos.forEach((icao) => {
@@ -470,15 +478,33 @@ const fmtNm = (a) => `${a.nm.toFixed(2)} 海里（${(a.nm * NM / 1000).toFixed(2
 // 以顯示到小數第 2 位的值判斷，避免畫面顯示 3.00 卻沒有提示
 const inApproach = (a) => Number(a.nm.toFixed(2)) <= APPROACH_NM;
 function airportHtml(as) {
-  const near = ui.airports[as.id];
-  if (!near?.length) return '';
+  const near = ui.airports[as.id] || [];
   return near.map((a) => {
+    if (a.manual) return `<div class="notice info airport-manual"><button class="btn ghost tiny" data-action="measure-remove" data-id="${as.id}" data-icao="${a.icao}" title="移除這個機場的測量">✕</button>📏 距 <b>${esc(a.name)}</b>（${a.icao}）：空域最近點距 <b>RWY ${esc(a.rwy)} 跑道頭 ${fmtNm(a)}</b>
+      <div class="meta">手動測量，空域最近點 ${esc(fmtCoord(a.p))}</div></div>`;
     const where = a.inZone ? '機場範圍內（民航局公告）' : '跑道頭 10 公里內';
     if (a.nm == null) return `<div class="notice danger">✈️ 位於 <b>${esc(a.name)}</b>（${a.icao}）${where}<div class="meta">此機場沒有跑道頭座標資料，無法計算距離</div></div>`;
     return `<div class="notice danger">✈️ 位於 <b>${esc(a.name)}</b>（${a.icao}）${where}：空域最近點距 <b>RWY ${esc(a.rwy)} 跑道頭 ${fmtNm(a)}</b>
       ${inApproach(a) ? `<div class="approach">⚠️ 受${esc(a.name)}近離場影響</div>` : ''}
       <div class="meta">空域最近點 ${esc(fmtCoord(a.p))}</div></div>`;
-  }).join('');
+  }).join('') + measureSelectHtml(as, near);
+}
+// 指定機場測量距離：列出還沒顯示的機場，由近到遠
+function measureSelectHtml(as, near) {
+  const rest = (ui.airportAll[as.id] || []).filter((a) => !near.some((x) => x.icao === a.icao));
+  if (!rest.length) return '';
+  return `<label class="inline measure"><span class="meta">📏 測量與機場距離</span>
+    <select data-measure-as="${as.id}"><option value="">選擇機場…</option>${rest.map((a) => `<option value="${a.icao}">${esc(a.name)}（${a.icao}）${a.nm.toFixed(1)} 海里</option>`).join('')}</select></label>`;
+}
+function setMeasure(as, icao, on) {
+  as.measure = (as.measure || []).filter((x) => x !== icao);
+  if (on) as.measure.push(icao);
+  save();
+  updateAirports(as);
+  renderAirportLines();
+  renderPanel();
+  const a = on && ui.airports[as.id].find((x) => x.icao === icao);
+  if (a && shapeById[as.id]) map.fitBounds(shapeById[as.id].getBounds().extend(a.th), { padding: [50, 50], maxZoom: 15 });
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -500,7 +526,7 @@ async function loadTowns() {
 }
 function updateRegions(as) {
   if (!townData.length) return;
-  const feat = asFeature(as);
+  const feat = asFeature(applyShape(as));
   const total = turf.area(feat);
   const [w0, s0, e0, n0] = turf.bbox(feat);
   const minPiece = Math.max(MIN_PIECE_M2, total * MIN_PIECE_RATIO);
@@ -560,7 +586,7 @@ function saveLibrary() {
   try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(library)); } catch { toast('此瀏覽器無法儲存空域庫（可能是無痕模式）', 'error'); }
 }
 const geomOf = (a) => (a.type === 'circle'
-  ? { type: 'circle', center: a.center.slice(), radius: a.radius }
+  ? { type: 'circle', center: a.center.slice(), radius: a.radius, hex: hexMode(a) }
   : { type: 'polygon', points: a.points.map((p) => p.slice()) });
 const sameGeom = (a, b) => JSON.stringify(geomOf(a)) === JSON.stringify(geomOf(b));
 const libShapeText = (it) => (it.type === 'circle' ? `圓形 半徑 ${Math.round(it.radius)} m` : `多邊形 ${it.points.length} 點`);
@@ -692,6 +718,8 @@ const layerControl = L.control.layers(baseLayers, {}, { collapsed: true }).addTo
 L.control.scale({ imperial: false }).addTo(map);
 
 const shapeById = {};
+const hexById = {}; // 圓形空域實際輸出的六邊形（虛線）
+const updateHex = (as) => hexById[as.id]?.setLatLngs(hexPoints(as));
 new ResizeObserver(() => map.invalidateSize()).observe(map.getContainer());
 
 // ── 民航局限制區 ──
@@ -769,7 +797,7 @@ function updateWarnings(as) {
     try { w.kinks = turf.kinks(asFeature(as)).features.length > 0; } catch { /* ignore */ }
   }
   if (ui.caa.items.length) {
-    const feat = asFeature(as);
+    const feat = asFeature(applyShape(as));
     const [w0, s0, e0, n0] = turf.bbox(feat);
     const seen = new Set();
     for (const it of ui.caa.items) {
@@ -793,6 +821,7 @@ function updateWarnings(as) {
 function renderAirspaces() {
   airspaceGroup.clearLayers();
   for (const k of Object.keys(shapeById)) delete shapeById[k];
+  for (const k of Object.keys(hexById)) delete hexById[k];
   state.airspaces.forEach((as) => {
     const selected = as.id === ui.selectedAirspaceId;
     const style = { color: AS_COLOR, weight: selected ? 3.5 : 2, fillColor: AS_COLOR, fillOpacity: selected ? 0.22 : 0.15, pane: 'airspace' };
@@ -808,6 +837,9 @@ function renderAirspaces() {
     });
     shape.addTo(airspaceGroup);
     shapeById[as.id] = shape;
+    if (as.type === 'circle') {
+      hexById[as.id] = L.polygon(hexPoints(as), { color: AS_COLOR, weight: 2, dashArray: '6,5', fill: false, interactive: false, pane: 'airspace' }).addTo(airspaceGroup);
+    }
   });
   renderEditHandles();
   renderElevation();
@@ -832,10 +864,11 @@ function renderAirportLines() {
   airportGroup.clearLayers();
   state.airspaces.forEach((as) => {
     (ui.airports[as.id] || []).filter((a) => a.nm != null).forEach((a) => {
-      L.polyline([a.p, a.th], { color: '#c62828', weight: 2, dashArray: '6,5', interactive: false })
-        .bindTooltip(`${a.nm.toFixed(2)} NM（${(a.nm * NM / 1000).toFixed(2)} km）`, { permanent: true, direction: 'center', className: 'dist-label' })
+      const color = a.manual ? '#1565c0' : '#c62828'; // 手動測量的用藍色
+      L.polyline([a.p, a.th], { color, weight: 2, dashArray: '6,5', interactive: false })
+        .bindTooltip(`${a.nm.toFixed(2)} NM（${(a.nm * NM / 1000).toFixed(2)} km）`, { permanent: true, direction: 'center', className: `dist-label ${a.manual ? 'manual' : ''}` })
         .addTo(airportGroup);
-      L.circleMarker(a.th, { radius: 5, color: '#c62828', fillColor: '#fff', fillOpacity: 1, weight: 2 })
+      L.circleMarker(a.th, { radius: 5, color, fillColor: '#fff', fillOpacity: 1, weight: 2 })
         .bindTooltip(`${a.name} RWY ${a.rwy} 跑道頭`, { direction: 'top' })
         .addTo(airportGroup);
     });
@@ -899,6 +932,7 @@ function renderEditHandles() {
       const ll = e.target.getLatLng();
       as.center = [ll.lat, ll.lng];
       shape.setLatLng(ll);
+      updateHex(as);
       rHandle.setLatLng(handlePos());
     });
     cHandle.on('dragend', () => commitAirspaceEdit(as));
@@ -906,6 +940,7 @@ function renderEditHandles() {
       const ll = e.target.getLatLng();
       as.radius = Math.max(10, distM(as.center, [ll.lat, ll.lng]));
       shape.setRadius(as.radius);
+      updateHex(as);
       const input = document.querySelector(`[data-as-field="radius"][data-id="${as.id}"]`);
       if (input) input.value = Math.round(as.radius);
     });
@@ -1096,8 +1131,18 @@ function simplifyRing(pts, max) {
   return ring;
 }
 const asCenterOfPoints = (pts) => [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length];
+// 本系統以六邊形輸出的圓形：說明欄記有圓心與半徑，且 6 個頂點仍吻合時還原成圓形（在別處改過形狀就當多邊形）
+const HEX_DESC_RE = /圓形：圓心 (-?[\d.]+), (-?[\d.]+)，半徑 (\d+) 公尺（以(內接|外切)六邊形表示）/;
+function hexToCircle(ring, desc) {
+  const m = desc.match(HEX_DESC_RE);
+  if (!m || ring.length !== 6) return null;
+  const as = { type: 'circle', center: [Number(m[1]), Number(m[2])], radius: Number(m[3]), hex: m[4] === '內接' ? 'inner' : 'outer' };
+  const tol = Math.max(1, as.radius * 0.001);
+  const pts = hexPoints(as);
+  return ring.every((p) => pts.some((q) => distM(p, q) <= tol)) ? as : null;
+}
 // 外環轉成空域：本系統輸出的圓形或看起來是圓的多邊形 → 圓形；超過 6 點 → 簡化
-function ringToAirspace(ringIn, meta) {
+function ringToAirspace(ringIn, meta, desc = '') {
   const ring = [];
   for (const p of ringIn) {
     const last = ring[ring.length - 1];
@@ -1105,6 +1150,8 @@ function ringToAirspace(ringIn, meta) {
   }
   if (ring.length > 1 && distM(ring[0], ring[ring.length - 1]) <= 0.5) ring.pop();
   if (ring.length < 3) return null;
+  const circle = hexToCircle(ring, desc);
+  if (circle) return { airspace: circle };
   const center = asCenterOfPoints(ring);
   const radii = ring.map((p) => distM(center, p));
   const meanR = radii.reduce((s, r) => s + r, 0) / radii.length;
@@ -1133,7 +1180,7 @@ async function importKmlFile(file) {
       if (state.airspaces.length >= MAX_AIRSPACES) { skipped += 1; return; }
       const outer = kmlEls(poly, 'outerBoundaryIs')[0] || poly;
       const coords = kmlEls(outer, 'coordinates')[0];
-      const res = coords && ringToAirspace(parseKmlCoords(coords.textContent), meta);
+      const res = coords && ringToAirspace(parseKmlCoords(coords.textContent), meta, kmlChild(pm, 'description')?.textContent || '');
       if (!res) return;
       const label = name ? (polys.length > 1 ? `${name}-${k + 1}` : name) : `空域${state.airspaces.length + 1}`;
       const as = {
@@ -1652,13 +1699,13 @@ function buildKml(airspaces, docName) {
   const styles = airspaces.map((as, i) => `
     <Style id="as${i}"><LineStyle><color>${kmlColor(AS_COLOR, 'ff')}</color><width>2.5</width></LineStyle><PolyStyle><color>${kmlColor(AS_COLOR, '55')}</color></PolyStyle></Style>`).join('');
   const placemarks = airspaces.map((as, i) => {
-    const ring = asFeature(as).geometry.coordinates[0];
+    const ring = asFeature(applyShape(as)).geometry.coordinates[0];
     // KML 外環建議逆時針
     const ccw = turf.booleanClockwise(ring) ? ring.slice().reverse() : ring;
     const coords = ccw.map(([lng, lat]) => `${lng.toFixed(7)},${lat.toFixed(7)},0`).join(' ');
     const desc = [
       `地點：${as.area || ''}`,
-      as.type === 'circle' ? `圓形：圓心 ${fmtCoord(as.center)}，半徑 ${Math.round(as.radius)} 公尺` : `多邊形頂點：${as.points.map(fmtCoord).join('；')}`,
+      as.type === 'circle' ? `圓形：圓心 ${as.center.map((v) => v.toFixed(7)).join(', ')}，半徑 ${Math.round(as.radius)} 公尺（以${hexMode(as) === 'inner' ? '內接' : '外切'}六邊形表示）` : `多邊形頂點：${as.points.map(fmtCoord).join('；')}`,
     ].filter(Boolean).join('<br>');
     return `
     <Placemark>
@@ -1667,8 +1714,7 @@ function buildKml(airspaces, docName) {
       <styleUrl>#as${i}</styleUrl>
       <ExtendedData>
         <Data name="地點"><value>${xmlEsc(as.area)}</value></Data>
-        <Data name="形狀"><value>${as.type === 'circle' ? '圓形' : '多邊形'}</value></Data>
-        ${as.type === 'circle' ? `<Data name="半徑_公尺"><value>${Math.round(as.radius)}</value></Data>` : ''}
+        <Data name="形狀"><value>多邊形</value></Data>
         <Data name="CKWT座標"><value>${xmlEsc(ckwtList(as))}</value></Data>
       </ExtendedData>
       <Polygon><tessellate>1</tessellate><outerBoundaryIs><LinearRing><coordinates>${coords}</coordinates></LinearRing></outerBoundaryIs></Polygon>
@@ -1781,6 +1827,7 @@ function resetView() {
   ui.candidates = {};
   ui.warnings = {};
   ui.airports = {};
+  ui.airportAll = {};
   ui.regions = {};
   ui.selectedAirspaceId = null;
   ui.selectedLaunchId = null;
@@ -1873,7 +1920,13 @@ function airspaceInfoHtml(as) {
     ${as.type === 'circle'
       ? `<div class="inline"><span class="meta">圓形　半徑</span>
            <input type="number" min="10" step="10" data-as-field="radius" data-id="${as.id}" value="${Math.round(as.radius)}"><span class="meta">公尺</span></div>
-         <div class="meta">圓心 <span class="coord">${esc(fmtCoord(as.center))}</span></div>`
+         <div class="meta">圓心 <span class="coord">${esc(fmtCoord(as.center))}</span></div>
+         <label class="inline measure"><span class="meta">KML 輸出</span>
+           <select data-hex-as="${as.id}">
+             <option value="outer" ${hexMode(as) === 'outer' ? 'selected' : ''}>外切六邊形（涵蓋整個圓）</option>
+             <option value="inner" ${hexMode(as) === 'inner' ? 'selected' : ''}>內接六邊形（不超出圓）</option>
+           </select></label>
+         <div class="meta">民航局系統不收圓形 KML，改以六邊形（地圖上的虛線）申請；高度、機場與限制區都依六邊形計算。</div>`
       : `<div class="meta">多邊形 ${as.points.length}/${MAX_POLY_POINTS} 點</div>`}
     <div class="meta">面積約 ${(area / 1e4).toFixed(2)} 公頃（${Math.round(area).toLocaleString()} m²）</div>
     ${regionHtml(as)}
@@ -2066,7 +2119,7 @@ function renderExportStep() {
       <label class="field">地點<input type="text" data-as-field="area" data-id="${as.id}" value="${esc(as.area)}"></label>
       ${airspaceInfoHtml(as)}
       <div class="meta">KML 檔名：<b>${esc(kmlFileBase(as))}.kml</b></div>
-      <div class="meta">CKWT 座標${as.type === 'circle' ? '（圓心）' : ''}：</div>
+      <div class="meta">CKWT 座標${as.type === 'circle' ? '（六邊形頂點）' : ''}：</div>
       <div class="inline"><input type="text" class="coord" readonly value="${esc(ckwtList(as))}"><button class="btn ghost tiny" data-action="copy" data-text="${esc(ckwtList(as))}">複製</button></div>
       <div class="meta"><b>起飛點</b></div>
       ${launchRowsHtml(as, true)}
@@ -2134,7 +2187,7 @@ panelEl.addEventListener('input', (e) => {
     const f = t.dataset.asField;
     if (f === 'radius') {
       const r = Number(t.value);
-      if (r >= 10) { as.radius = r; shapeById[as.id]?.setRadius(r); renderEditHandles(); }
+      if (r >= 10) { as.radius = r; shapeById[as.id]?.setRadius(r); updateHex(as); renderEditHandles(); }
     } else {
       as[f] = t.value;
       if (f === 'area') as.areaAuto = false;
@@ -2186,6 +2239,16 @@ panelEl.addEventListener('dragstart', (e) => {
 });
 panelEl.addEventListener('change', (e) => {
   const t = e.target;
+  if (t.dataset.measureAs) {
+    const as = getAs(t.dataset.measureAs);
+    if (as && t.value) setMeasure(as, t.value, true);
+    return;
+  }
+  if (t.dataset.hexAs) {
+    const as = getAs(t.dataset.hexAs);
+    if (as) { as.hex = t.value; commitAirspaceEdit(as); }
+    return;
+  }
   if (t.dataset.field === 'overview') {
     state.overview = ensureClosing(state.overview);
     t.value = state.overview;
@@ -2306,6 +2369,7 @@ function handleAction(action, data, btn) {
       if (lpsOf(data.id).length && !confirm(`重新產生會取代「${as.name}」目前的起飛點，確定？`)) return;
       autoGenerate(as);
       break;
+    case 'measure-remove': setMeasure(as, data.icao, false); break;
     case 'range-all': state.rangeHidden = []; save(); renderLaunch(); renderPanel(); break;
     case 'range-none': state.rangeHidden = state.airspaces.map((x) => x.id); save(); renderLaunch(); renderPanel(); break;
     case 'lp-insert': insertLaunchIntoOverview(); break;
